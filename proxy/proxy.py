@@ -8,7 +8,10 @@
 * Passes every other request through unchanged.
 """
 import asyncio
+import base64
+import binascii
 import json
+import re
 import os
 import uuid
 
@@ -41,6 +44,39 @@ def reply(data, status=200):
     resp = web.Response(status=status, body=json.dumps(data, separators=(",", ":")).encode(), headers=COMMON)
     resp.headers["Content-Type"] = "application/json"
     return resp
+
+
+def normalize_identifier(value):
+    """anisette-server-rs wants the identifier as standard Base64 of 16 bytes.
+    SideStore can send it as a UUID / hex string or unpadded Base64: convert those."""
+    if not isinstance(value, str):
+        return value
+    v = value.strip()
+    for candidate in (v, v + "=" * (-len(v) % 4)):
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                raw = decoder(candidate)
+            except (binascii.Error, ValueError):
+                continue
+            if len(raw) == 16:
+                return base64.b64encode(raw).decode()
+    hexs = v.replace("-", "")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", hexs):
+        return base64.b64encode(bytes.fromhex(hexs)).decode()
+    return value
+
+
+def fix_identifier(payload):
+    if isinstance(payload, dict) and "identifier" in payload:
+        before = payload["identifier"]
+        after = normalize_identifier(before)
+        if after != before:
+            payload["identifier"] = after
+            print(f"[id] converted identifier ({len(str(before))} chars -> Base64)", flush=True)
+        elif len(str(before)) != 24:
+            print(f"[id] identifier left as is ({len(str(before))} chars)", flush=True)
+        return True
+    return False
 
 
 def remember_rinfo(data):
@@ -124,6 +160,8 @@ async def provisioning_session(request):
                     text = msg.data
                     try:
                         payload = json.loads(text)
+                        if fix_identifier(payload):
+                            text = json.dumps(payload)
                         if "ptm" in payload and "tk" in payload and "X-Apple-I-MD-RINFO" not in payload:
                             payload["X-Apple-I-MD-RINFO"] = await current_rinfo(request.app["session"])
                             text = json.dumps(payload)
@@ -165,6 +203,12 @@ async def provisioning_session(request):
 
 async def get_headers(request):
     body = await request.read()
+    try:
+        req = json.loads(body)
+        if fix_identifier(req):
+            body = json.dumps(req).encode()
+    except ValueError:
+        pass
     async with emulator:
         async with request.app["session"].post(UPSTREAM + "/v3/get_headers", params=request.query, data=body,
                                                headers={"Content-Type": "application/json"}) as r:

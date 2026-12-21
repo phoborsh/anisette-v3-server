@@ -209,14 +209,22 @@ async def get_headers(request):
             body = json.dumps(req).encode()
     except ValueError:
         pass
-    async with emulator:
-        async with request.app["session"].post(UPSTREAM + "/v3/get_headers", params=request.query, data=body,
-                                               headers={"Content-Type": "application/json"}) as r:
-            data = await r.read()
-    try:
-        payload = json.loads(data)
-    except ValueError:
-        payload = None
+    # On the free CPU the emulator sometimes runs out of its time budget and the
+    # upstream answers GetHeadersError for a perfectly valid adi_pb: retry a few times.
+    attempts = int(os.environ.get("GET_HEADERS_ATTEMPTS", "4"))
+    for attempt in range(1, attempts + 1):
+        async with emulator:
+            async with request.app["session"].post(UPSTREAM + "/v3/get_headers", params=request.query, data=body,
+                                                   headers={"Content-Type": "application/json"}) as r:
+                data = await r.read()
+        try:
+            payload = json.loads(data)
+        except ValueError:
+            payload = None
+        if not (isinstance(payload, dict) and payload.get("result") == "GetHeadersError") or attempt == attempts:
+            break
+        print(f"[http] get_headers failed (attempt {attempt}/{attempts}), retrying", flush=True)
+        await asyncio.sleep(1)
     if isinstance(payload, dict) and payload.get("result") == "Headers":
         if HEADERS_RINFO:
             payload["X-Apple-I-MD-RINFO"] = HEADERS_RINFO
